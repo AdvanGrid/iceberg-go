@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -618,6 +619,43 @@ func TestRewriteDataFiles_PartialProgress(t *testing.T) {
 	assert.Same(t, tbl, result.Table)
 	assert.Equal(t, 6, result.RemovedDataFiles)
 	assert.Equal(t, beforeSnapshots+result.RewrittenGroups, len(tbl.Metadata().Snapshots()))
+}
+
+// A concurrent overwrite can replace a file of a later batch. The first
+// batch's commit picks that overwrite up, so the later batch is staged on a
+// snapshot without the file. Callers replan on ErrCommitDiverged, as they do
+// when the overwrite lands while a batch commits.
+func TestRewriteDataFiles_PartialProgressReportsAFileReplacedBetweenBatchesAsDiverged(t *testing.T) {
+	tbl, _ := newConcurrentRewriteTestTable(t)
+	arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+	for i := range 4 {
+		dataPath := tbl.Location() + fmt.Sprintf("/data/between-batches-%d.parquet", i)
+		writeParquetFile(t, dataPath, arrowSc, fmt.Sprintf(`[{"id": %d, "data": "row"}]`, i+1))
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.AddFiles(t.Context(), []string{dataPath}, nil, false))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+	}
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tasks, 4)
+	slices.SortFunc(tasks, func(a, b table.FileScanTask) int { return strings.Compare(a.File.FilePath(), b.File.FilePath()) })
+	groups := []table.CompactionTaskGroup{
+		{PartitionKey: "a", Tasks: tasks[:2]},
+		{PartitionKey: "b", Tasks: tasks[2:]},
+	}
+
+	_, err = tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil)
+	require.NoError(t, err)
+	result, err := tbl.NewTransaction().RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true,
+		MaxCommits:      2,
+	})
+
+	require.ErrorIs(t, err, table.ErrCommitDiverged)
+	assert.Equal(t, 1, result.RewrittenGroups)
+	assertRowCount(t, result.Table, 3)
 }
 
 func TestRewriteDataFiles_PartialProgressMaxCommitsProcessesAllGroups(t *testing.T) {
