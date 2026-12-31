@@ -773,6 +773,13 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		}
 		if err := groupTxn.ReplaceFiles(ctx, oldDataFiles, newDataFiles, deletesToRemove,
 			props, withRewriteSemantics()); err != nil {
+			// The groups were planned before the first batch. Once a batch has
+			// committed, current also holds concurrent commits, and one of
+			// them may have replaced a planned file.
+			if result.RewrittenGroups > 0 && (errors.Is(err, errDataFilesNotInTable) || errors.Is(err, errReplacedDataFilesNotInTable)) {
+				err = fmt.Errorf("%w: %w", ErrCommitDiverged, err)
+			}
+
 			return result, cleanupBatch(fmt.Errorf("stage partial rewrite batch: %w", err))
 		}
 		groupTxn.addValidator(rewriteValidator(rewrittenFiles))

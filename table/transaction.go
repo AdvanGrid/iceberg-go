@@ -46,6 +46,13 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// errDataFilesNotInTable and errReplacedDataFilesNotInTable report that a
+// file to replace is not live in the snapshot the replacement is staged on.
+var (
+	errDataFilesNotInTable         = errors.New("cannot delete files that do not belong to the table")
+	errReplacedDataFilesNotInTable = errors.New("cannot delete data files that do not belong to the table")
+)
+
 type snapshotUpdate struct {
 	txn           *Transaction
 	io            io.WriteFileIO
@@ -987,7 +994,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	}
 
 	if len(markedForDeletion) != len(setToDelete) {
-		return errors.New("cannot delete files that do not belong to the table")
+		return errDataFilesNotInTable
 	}
 
 	if meta.NameMapping() == nil {
@@ -1715,7 +1722,7 @@ func (t *Transaction) ReplaceDataFilesWithDataFiles(ctx context.Context, filesTo
 	}
 
 	if len(markedForDeletion) != len(setToDelete) {
-		return errors.New("cannot delete files that do not belong to the table")
+		return errDataFilesNotInTable
 	}
 
 	if !cfg.skipAutoNameMapping {
@@ -2040,7 +2047,7 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 		delete(liveDataFiles, path)
 	}
 	if len(markedDataForDeletion) != len(setToDelete) {
-		return errors.New("cannot delete data files that do not belong to the table")
+		return errReplacedDataFilesNotInTable
 	}
 	if len(markedDeleteForRemoval) != len(setDeleteFilesToRemove) {
 		return errors.New("cannot remove delete files that do not belong to the table")
@@ -2701,6 +2708,10 @@ func (t *fileClassificationTask) buildManifestEvaluator(specID int) (func(iceber
 	return buildManifestEvaluator(specID, t.meta, t.meta.CurrentSchema(), t.partitionFilters, t.caseSensitive)
 }
 
+func (t *fileClassificationTask) buildPartitionEvaluator(specID int) (func(iceberg.DataFile) (bool, error), error) {
+	return buildPartitionEvaluator(specID, t.meta, t.meta.CurrentSchema(), t.partitionFilters, t.caseSensitive)
+}
+
 func (t *fileClassificationTask) buildPartitionProjection(specID int) (iceberg.BooleanExpression, error) {
 	return buildPartitionProjection(specID, t.meta, t.meta.CurrentSchema(), t.rowFilter, t.caseSensitive)
 }
@@ -2732,6 +2743,7 @@ func (t *Transaction) classifyFilesForFilteredDeletions(ctx context.Context, fs 
 
 	classificationTask := newFileClassificationTask(builtMeta, filter, caseSensitive)
 	manifestEvaluators := newKeyDefaultMapWrapErr(classificationTask.buildManifestEvaluator)
+	partitionEvaluators := newKeyDefaultMapWrapErr(classificationTask.buildPartitionEvaluator)
 
 	s := t.planningSnapshot(meta)
 	var manifests []iceberg.ManifestFile
@@ -2762,6 +2774,11 @@ func (t *Transaction) classifyFilesForFilteredDeletions(ctx context.Context, fs 
 				return nil
 			}
 
+			partitionEval, err := partitionEvaluators.Get(int(manifest.PartitionSpecID()))
+			if err != nil {
+				return fmt.Errorf("failed to build partition evaluator for spec %d: %w", manifest.PartitionSpecID(), err)
+			}
+
 			localDelete := make([]iceberg.DataFile, 0)
 			localRewrite := make([]iceberg.DataFile, 0)
 			localSeqByPath := make(map[string]*int64)
@@ -2776,6 +2793,14 @@ func (t *Transaction) classifyFilesForFilteredDeletions(ctx context.Context, fs 
 
 				df := entry.DataFile()
 				if df.ContentType() != iceberg.EntryContentData {
+					continue
+				}
+
+				inPartition, err := partitionEval(df)
+				if err != nil {
+					return fmt.Errorf("failed to evaluate partition of data file %s: %w", df.FilePath(), err)
+				}
+				if !inPartition {
 					continue
 				}
 
